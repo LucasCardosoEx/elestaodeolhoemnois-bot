@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS familias (
 );
 CREATE TABLE IF NOT EXISTS usuarios (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    discord_id INTEGER UNIQUE,      -- vazio = pessoa que não está no Discord
+    discord_id INTEGER,             -- vazio = pessoa sem Discord; pode repetir (várias contas Steam)
     nome TEXT,
     steamid TEXT UNIQUE NOT NULL,
     familia_id INTEGER REFERENCES familias(id) ON DELETE SET NULL,
@@ -73,22 +73,27 @@ class DB:
         self.con.commit()
 
     def _migrar_usuarios(self):
-        """Banco da versão antiga (usuários só por Discord) → nova (Discord opcional + nome)."""
-        colunas = [r["name"] for r in self.con.execute("PRAGMA table_info(usuarios)")]
-        if not colunas or "id" in colunas:
+        """Atualiza bancos de versões antigas para o formato atual:
+        uma linha por conta Steam, Discord opcional e podendo repetir."""
+        tabela = self.con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='usuarios'").fetchone()
+        if not tabela:
             return
-        self.con.executescript("""
+        colunas = [r["name"] for r in self.con.execute("PRAGMA table_info(usuarios)")]
+        if "id" in colunas and "discord_id INTEGER UNIQUE" not in tabela["sql"]:
+            return
+        nome = "nome" if "nome" in colunas else "NULL"
+        self.con.executescript(f"""
             ALTER TABLE usuarios RENAME TO usuarios_antigo;
             CREATE TABLE usuarios (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                discord_id INTEGER UNIQUE,
+                discord_id INTEGER,
                 nome TEXT,
                 steamid TEXT UNIQUE NOT NULL,
                 familia_id INTEGER REFERENCES familias(id) ON DELETE SET NULL,
                 registrado_em INTEGER NOT NULL
             );
-            INSERT INTO usuarios(discord_id, steamid, familia_id, registrado_em)
-                SELECT discord_id, steamid, familia_id, registrado_em FROM usuarios_antigo;
+            INSERT INTO usuarios(discord_id, nome, steamid, familia_id, registrado_em)
+                SELECT discord_id, {nome}, steamid, familia_id, registrado_em FROM usuarios_antigo;
             DROP TABLE usuarios_antigo;
         """)
         self.con.commit()
@@ -150,8 +155,8 @@ class DB:
     def mover(self, steamid, familia_id) -> bool:
         return self._q("UPDATE usuarios SET familia_id=? WHERE steamid=?", (familia_id, steamid)).rowcount > 0
 
-    def usuario_por_discord(self, discord_id):
-        return self._q(self._SELECT_USUARIO + " WHERE u.discord_id=?", (discord_id,)).fetchone()
+    def contas_do_discord(self, discord_id):
+        return self._q(self._SELECT_USUARIO + " WHERE u.discord_id=?", (discord_id,)).fetchall()
 
     def usuario_por_steam(self, steamid):
         return self._q(self._SELECT_USUARIO + " WHERE u.steamid=?", (steamid,)).fetchone()

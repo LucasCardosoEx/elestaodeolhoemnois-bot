@@ -90,8 +90,9 @@ class Comandos(commands.Cog):
             nome = m.display_name if m else (u["nome"] or f"Discord {u['discord_id']}")
         else:
             nome = u["nome"] or "?"
-        persona = self.bot.tracker.perfis.get(u["steamid"], {}).get("nome")
-        return f"{nome} ({persona})" if persona and persona != nome else nome
+        # Sempre mostra a conta Steam junto, pra diferenciar quem tem mais de uma
+        persona = self.bot.tracker.perfis.get(u["steamid"], {}).get("nome") or f"Steam …{u['steamid'][-4:]}"
+        return f"{nome} ({persona})"
 
     async def ac_pessoa(self, it: discord.Interaction, atual: str):
         opcoes = []
@@ -125,16 +126,15 @@ class Comandos(commands.Cog):
         if not jogadores:
             return await responder(it, "Não achei esse perfil na Steam.")
 
-        pela_steam = self.db.usuario_por_steam(steamid)
-        pelo_discord = self.db.usuario_por_discord(membro.id) if membro else None
-        if pela_steam and pelo_discord and pela_steam["id"] != pelo_discord["id"]:
-            return await responder(it, "Essa conta Steam já está registrada para outra pessoa.")
-        if pela_steam and membro and pela_steam["discord_id"] not in (None, membro.id):
-            return await responder(it, f"Essa conta Steam já está registrada para <@{pela_steam['discord_id']}>.")
-        existente = pela_steam or pelo_discord
+        # Cada conta Steam é um registro; a mesma pessoa pode ter várias contas.
+        # Registrar de novo uma conta já cadastrada só atualiza dono/nome/família.
+        existente = self.db.usuario_por_steam(steamid)
+        if existente and membro and existente["discord_id"] not in (None, membro.id):
+            return await responder(it, f"Essa conta Steam já está registrada para <@{existente['discord_id']}>.")
         nome_final = nome or (existente["nome"] if existente else None) or (membro.display_name if membro else None)
         self.db.salvar_usuario(existente["id"] if existente else None, membro.id if membro else None,
                                nome_final, steamid, fam["id"] if fam else None)
+        outras = [c for c in (self.db.contas_do_discord(membro.id) if membro else []) if c["steamid"] != steamid]
 
         p = jogadores[0]
         avisos = []
@@ -152,7 +152,9 @@ class Comandos(commands.Cog):
         await responder(
             it,
             f"✅ {quem(u)} → **{p.get('personaname')}** ({p.get('profileurl')})\n"
-            f"Família: **{fam['nome'] if fam else 'nenhuma'}**\n" + "\n".join(avisos),
+            f"Família: **{fam['nome'] if fam else 'nenhuma'}**\n"
+            + (f"Essa pessoa agora tem {len(outras) + 1} contas Steam registradas.\n" if outras else "")
+            + "\n".join(avisos),
         )
 
     @steam.command(name="familia", description="Muda a família de alguém registrado")
