@@ -308,6 +308,7 @@ class Tracker:
         await self.publicar(Evento(
             tipo="wishlist", steamid=sid, discord_id=u["discord_id"], appid=i["appid"],
             jogo=f"App {i['appid']}", titulo="⭐ {persona} colocou {jogo} na lista de desejos",
+            descricao=f"Novo jogo na lista de desejos de {quem(u)}.",
             detalhe="lista de desejos",
         ))
 
