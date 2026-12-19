@@ -7,7 +7,7 @@ import time
 import discord
 
 from db import PADRAO_ATIVIDADES, PADRAO_FAMILIA, quem
-from embeds import Evento, montar_embeds
+from embeds import CORES, Evento, card_jogo, montar_embeds
 from steam_api import COMUNIDADE, LOJA, SteamError, tem_family_share
 
 log = logging.getLogger("tracker")
@@ -19,9 +19,7 @@ CACHE_LOJA = 7 * 86400
 CHECA_FAMILY = {"jogo_novo", "wishlist"}
 LIMITE_UPLOAD_MB = int(os.getenv("LIMITE_UPLOAD_MB", "8"))  # margem abaixo dos 10 MB do Discord (servidor sem boost)
 
-LIMITE_JOGOS = 10
-LIMITE_WISHLIST = 5
-LIMITE_CONQUISTAS_LISTADAS = 8
+POR_MENSAGEM = 10  # passou disso (jogos, conquistas, prints), abre uma mensagem de continuação
 
 
 class Tracker:
@@ -147,22 +145,17 @@ class Tracker:
         if not novos:
             return
         self.db.add_vistos(sid, "jogo", [g["appid"] for g in novos])
-        for g in novos[:LIMITE_JOGOS]:
-            await self.publicar(Evento(
-                tipo="jogo_novo", steamid=sid, discord_id=u["discord_id"], appid=g["appid"],
-                jogo=g.get("name", f"App {g['appid']}"),
-                titulo="🛒 {persona} adicionou {jogo} à biblioteca",
-                descricao=f"Novo jogo na biblioteca de {quem(u)}.",
-                detalhe="jogo novo",
-                conteudo_familia="👨‍👩‍👧 Jogo novo disponível pra família!",
-            ))
-        if len(novos) > LIMITE_JOGOS:
-            resto = ", ".join(g.get("name", str(g["appid"])) for g in novos[LIMITE_JOGOS:])
-            await self.publicar(Evento(
-                tipo="jogo_novo", steamid=sid, discord_id=u["discord_id"], appid=None, jogo="vários",
-                titulo=f"🛒 {{persona}} adicionou mais {len(novos) - LIMITE_JOGOS} jogos",
-                descricao=resto[:3500], detalhe="vários jogos novos",
-            ))
+        if len(novos) > 1:
+            return await self._publicar_lote(u, "jogo_novo", [(g["appid"], g.get("name")) for g in novos])
+        g = novos[0]
+        await self.publicar(Evento(
+            tipo="jogo_novo", steamid=sid, discord_id=u["discord_id"], appid=g["appid"],
+            jogo=g.get("name", f"App {g['appid']}"),
+            titulo="🛒 {persona} adicionou {jogo} à biblioteca",
+            descricao=f"Novo jogo na biblioteca de {quem(u)}.",
+            detalhe="jogo novo",
+            conteudo_familia="👨‍👩‍👧 Jogo novo disponível pra família!",
+        ))
 
     async def _conquistas(self, u, jogos):
         sid = u["steamid"]
@@ -199,13 +192,12 @@ class Tracker:
         schema = self.schemas[appid]
 
         linhas = []
-        for a in novas[:LIMITE_CONQUISTAS_LISTADAS]:
+        for a in novas:
             s = schema.get(a["apiname"], {})
             nome = s.get("displayName") or a.get("name") or a["apiname"]
             desc = s.get("description") or a.get("description") or ""
             linhas.append(f"**{nome}**" + (f" — {desc}" if desc else ""))
-        if len(novas) > LIMITE_CONQUISTAS_LISTADAS:
-            linhas.append(f"*...e mais {len(novas) - LIMITE_CONQUISTAS_LISTADAS}*")
+        blocos = [linhas[i:i + POR_MENSAGEM] for i in range(0, len(linhas), POR_MENSAGEM)]
 
         total, n_feitas = len(lista), len(feitas)
         completou = n_feitas == total
@@ -216,11 +208,20 @@ class Tracker:
             titulo = "🏆 {persona} desbloqueou " + (f"{n} conquistas" if n > 1 else "uma conquista") + " em {jogo}"
         await self.publicar(Evento(
             tipo="conquista", steamid=sid, discord_id=u["discord_id"], appid=appid, jogo=nome_jogo,
-            titulo=titulo, descricao="\n".join(linhas),
+            titulo=titulo, descricao="\n".join(blocos[0]),
             thumb=schema.get(novas[0]["apiname"], {}).get("icon"),
             campos=[("Progresso", f"{n_feitas}/{total} ({n_feitas * 100 // total}%)")],
             detalhe=("100% das conquistas" if completou else f"{n} conquista(s)"),
         ))
+        canal = self.db.get_config("canal_atividades")
+        if len(blocos) > 1 and canal and "conquista" in self.db.get_config("eventos_atividades", PADRAO_ATIVIDADES):
+            app = self.db.get_app(appid)
+            jogo = (app["nome"] if app and app["nome"] else None) or nome_jogo
+            persona = self.perfis.get(sid, {}).get("nome") or u["nome"] or "Alguém"
+            for bloco in blocos[1:]:
+                await self._enviar(canal, embed=discord.Embed(
+                    title=f"🏆 {persona}, {jogo} (continuação)", description="\n".join(bloco),
+                    color=CORES["conquista"]))
 
     async def _prints(self, u):
         sid = u["steamid"]
@@ -276,7 +277,7 @@ class Tracker:
                 if dados is None:
                     falhas += 1
                     continue
-                if lote and (len(lote) == 10 or tamanho + len(dados) > limite):
+                if lote and (len(lote) == POR_MENSAGEM or tamanho + len(dados) > limite):
                     await despachar()
                 lote.append(dados)
                 tamanho += len(dados)
@@ -299,12 +300,16 @@ class Tracker:
         novos = [i for i in itens if str(i["appid"]) not in vistos]
         self.db.add_vistos(sid, "wishlist", [i["appid"] for i in novos])
         novos = [i for i in novos if i.get("date_added", 0) >= u["registrado_em"]]
-        for i in novos[:LIMITE_WISHLIST]:
-            await self.publicar(Evento(
-                tipo="wishlist", steamid=sid, discord_id=u["discord_id"], appid=i["appid"],
-                jogo=f"App {i['appid']}", titulo="⭐ {persona} colocou {jogo} na lista de desejos",
-                detalhe="lista de desejos",
-            ))
+        if not novos:
+            return
+        if len(novos) > 1:
+            return await self._publicar_lote(u, "wishlist", [(i["appid"], None) for i in novos])
+        i = novos[0]
+        await self.publicar(Evento(
+            tipo="wishlist", steamid=sid, discord_id=u["discord_id"], appid=i["appid"],
+            jogo=f"App {i['appid']}", titulo="⭐ {persona} colocou {jogo} na lista de desejos",
+            detalhe="lista de desejos",
+        ))
 
     # ================= family share =================
     async def info_jogo(self, appid, forcar=False):
@@ -356,6 +361,39 @@ class Tracker:
 
         self.db.registrar_evento(ev.discord_id, ev.steamid, ev.tipo, ev.appid, nome_jogo,
                                  ev.detalhe, fam, ev.imagem, ev.url or (f"{LOJA}/app/{ev.appid}" if ev.appid else None))
+
+    async def _publicar_lote(self, u, tipo, jogos):
+        """Vários jogos de uma vez (compras ou lista de desejos): um card por jogo,
+        até POR_MENSAGEM cards por mensagem; passou disso, mensagem de continuação."""
+        sid = u["steamid"]
+        persona = self.perfis.get(sid, {}).get("nome") or u["nome"] or "Alguém"
+        cards, com_fs = [], 0
+        for appid, nome in jogos:
+            app = await self.info_jogo(appid)
+            fam = self.family_efetivo(app)
+            com_fs += fam == 1
+            nome_jogo = (app["nome"] if app and app["nome"] else None) or nome or f"App {appid}"
+            cards.append(card_jogo(appid, nome_jogo, app, fam))
+            self.db.registrar_evento(u["discord_id"], sid, tipo, appid, nome_jogo,
+                                     "jogo novo" if tipo == "jogo_novo" else "lista de desejos",
+                                     fam, None, f"{LOJA}/app/{appid}")
+        n = len(cards)
+        if tipo == "jogo_novo":
+            emoji, resumo = "🛒", f"🛒 **{persona}** adicionou {n} jogos à biblioteca · {com_fs} com Family Share"
+        else:
+            emoji, resumo = "⭐", f"⭐ **{persona}** colocou {n} jogos na lista de desejos · {com_fs} com Family Share"
+
+        destinos = []
+        canal = self.db.get_config("canal_atividades")
+        if canal and tipo in self.db.get_config("eventos_atividades", PADRAO_ATIVIDADES):
+            destinos.append(canal)
+        if (tipo == "jogo_novo" and u["familia_canal"]
+                and tipo in self.db.get_config("eventos_familia", PADRAO_FAMILIA)):
+            destinos.append(u["familia_canal"])
+        for destino in destinos:
+            for i in range(0, n, POR_MENSAGEM):
+                texto = resumo if i == 0 else f"{emoji} **{persona}**, continuação"
+                await self._enviar(destino, content=texto, embeds=cards[i:i + POR_MENSAGEM])
 
     async def _enviar(self, canal_id, **kwargs):
         canal = self.bot.get_channel(canal_id)

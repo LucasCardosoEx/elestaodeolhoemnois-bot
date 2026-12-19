@@ -78,3 +78,16 @@ def montar_embeds(ev: Evento, *args, **kwargs) -> list[discord.Embed]:
     principal = montar_embed(ev, *args, **kwargs)
     extras = [discord.Embed(url=principal.url).set_image(url=img) for img in ev.imagens[:3]]
     return [principal] + extras
+
+
+def card_jogo(appid, nome, app, fam) -> discord.Embed:
+    """Card compacto de um jogo, pra quando vários chegam juntos (compras, lista de desejos)."""
+    manual = app is not None and app["override"] is not None
+    preco = app["preco"] if app and app["preco"] else None
+    e = discord.Embed(
+        title=nome[:256], url=f"{LOJA}/app/{appid}",
+        description=texto_family(fam, manual) + (f" · {preco}" if preco else ""),
+        color={1: 0x2ECC71, 0: 0xE74C3C}.get(fam, 0x95A5A6),
+    )
+    e.set_thumbnail(url=(app["header"] if app and app["header"] else None) or header_padrao(appid))
+    return e
