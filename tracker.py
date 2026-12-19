@@ -252,7 +252,7 @@ class Tracker:
         pagina = f"{COMUNIDADE}/profiles/{sid}/screenshots/" + (f"?appid={appid}" if appid else "")
         link = lista[0]["pagina"] if n == 1 else pagina
 
-        titulo = f"📸 **{persona}**, " + (f"print de **{jogo}**" if n == 1 else f"{n} prints de **{jogo}**")
+        titulo = f"📸 **{persona}** tirou " + (f"um print em **{jogo}**" if n == 1 else f"{n} prints em **{jogo}**")
         legenda = f"\n> {lista[0]['legenda']}" if n == 1 and lista[0]["legenda"] else ""
         cabecalho = f"{titulo} · [Ver na Steam](<{link}>){legenda}"
 
