@@ -346,11 +346,11 @@ class Tracker:
         if canal_atividades and ev.tipo in self.db.get_config("eventos_atividades", PADRAO_ATIVIDADES):
             await self._enviar(canal_atividades, embeds=montar_embeds(ev, perfil, nome_jogo, app, fam))
 
-        # Só vai pro chat da família se o jogo TEM family share
-        if (fam == 1 and u and u["familia_canal"]
+        # Compras vão pro chat da família com ✅ ou ❌; os outros tipos, só se o jogo tem family share
+        if ((fam == 1 or ev.tipo == "jogo_novo") and u and u["familia_canal"]
                 and ev.tipo in self.db.get_config("eventos_familia", PADRAO_FAMILIA)):
             await self._enviar(
-                u["familia_canal"], content=ev.conteudo_familia,
+                u["familia_canal"], content=ev.conteudo_familia if fam == 1 else None,
                 embeds=montar_embeds(ev, perfil, nome_jogo, app, fam, familia_nome=u["familia_nome"]),
             )
 
