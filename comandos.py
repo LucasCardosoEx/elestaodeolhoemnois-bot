@@ -208,6 +208,11 @@ class Comandos(commands.Cog):
         self.db.set_config("canal_atividades", canal.id)
         await responder(it, f"✅ Atividades vão em {canal.mention}.")
 
+    @config.command(name="canal-strava", description="Canal que recebe as atividades do Strava")
+    async def config_canal_strava(self, it, canal: discord.TextChannel):
+        self.db.set_config("canal_strava", canal.id)
+        await responder(it, f"✅ Atividades do Strava vão em {canal.mention}.")
+
     @config.command(name="eventos", description="Liga/desliga um tipo de aviso no canal de atividades ou nas famílias")
     @app_commands.describe(destino="Onde", tipo="Tipo de atividade", ativo="Ligado?")
     @app_commands.choices(destino=[app_commands.Choice(name="Canal de atividades", value="atividades"),

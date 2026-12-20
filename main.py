@@ -12,6 +12,7 @@ from discord.ext import commands  # noqa: E402
 from comandos import Comandos, responder  # noqa: E402
 from db import DB  # noqa: E402
 from steam_api import Steam  # noqa: E402
+from strava import Strava, StravaCmds, StravaTracker  # noqa: E402
 from tracker import Tracker  # noqa: E402
 
 os.makedirs("data", exist_ok=True)
@@ -35,10 +36,14 @@ class SteamBot(commands.Bot):
         self.db = DB(os.getenv("BANCO", "data/bot.db"))
         self.steam = Steam(STEAM_API_KEY)
         self.tracker = Tracker(self)
+        self.strava = Strava(self.db)
+        self.strava_tracker = StravaTracker(self)
 
     async def setup_hook(self):
         await self.steam.iniciar()
+        await self.strava.iniciar()
         await self.add_cog(Comandos(self))
+        await self.add_cog(StravaCmds(self))
         self.tree.on_error = self.erro_comando
         try:
             if GUILD_ID:
@@ -56,6 +61,7 @@ class SteamBot(commands.Bot):
         except Exception:
             log.exception("Falha ao registrar os comandos")
         self.tracker.iniciar()
+        self.strava_tracker.iniciar()
 
     async def erro_comando(self, it: discord.Interaction, erro: app_commands.AppCommandError):
         log.exception("erro no comando", exc_info=erro)
@@ -69,6 +75,7 @@ class SteamBot(commands.Bot):
 
     async def close(self):
         await self.steam.fechar()
+        await self.strava.fechar()
         await super().close()
 
 
