@@ -7,7 +7,7 @@ import time
 import discord
 
 from db import PADRAO_ATIVIDADES, PADRAO_FAMILIA, quem
-from embeds import CORES, Evento, montar_embeds
+from embeds import CORES, Evento, layout_lote, montar_embeds
 from steam_api import COMUNIDADE, LOJA, SteamError, header_padrao, tem_family_share
 
 log = logging.getLogger("tracker")
@@ -364,29 +364,29 @@ class Tracker:
                                  ev.detalhe, fam, ev.imagem, ev.url or (f"{LOJA}/app/{ev.appid}" if ev.appid else None))
 
     async def _publicar_lote(self, u, tipo, jogos):
-        """Vários jogos de uma vez (compras ou lista de desejos): um card com a lista,
-        até POR_MENSAGEM jogos por card; passou disso, mensagem de continuação."""
+        """Vários jogos de uma vez (compras ou lista de desejos): um bloco com uma linha
+        por jogo e a capa do lado; até POR_MENSAGEM jogos por mensagem, depois continuação."""
         sid = u["steamid"]
         persona = self.perfis.get(sid, {}).get("nome") or u["nome"] or "Alguém"
-        linhas, capas, com_fs = [], [], 0
+        itens, com_fs = [], 0
         for appid, nome in jogos:
             app = await self.info_jogo(appid)
             fam = self.family_efetivo(app)
             com_fs += fam == 1
             nome_jogo = (app["nome"] if app and app["nome"] else None) or nome or f"App {appid}"
             preco = app["preco"] if app and app["preco"] else None
-            linhas.append(f"{ {1: '✅', 0: '❌'}.get(fam, '❔') } [{nome_jogo}]({LOJA}/app/{appid})"
-                          + (f" · {preco}" if preco else ""))
-            capas.append((app["header"] if app and app["header"] else None) or header_padrao(appid))
+            texto = (f"**[{nome_jogo}]({LOJA}/app/{appid})**\n"
+                     f"{ {1: '✅', 0: '❌'}.get(fam, '❔') } Family Share" + (f" · {preco}" if preco else ""))
+            capa = (app["header"] if app and app["header"] else None) or header_padrao(appid)
+            itens.append((texto, capa))
             self.db.registrar_evento(u["discord_id"], sid, tipo, appid, nome_jogo,
                                      "jogo novo" if tipo == "jogo_novo" else "lista de desejos",
                                      fam, None, f"{LOJA}/app/{appid}")
-        n = len(linhas)
+        n = len(itens)
         if tipo == "jogo_novo":
             emoji, acao = "🛒", f"adicionou {n} jogos à biblioteca"
         else:
             emoji, acao = "⭐", f"colocou {n} jogos na lista de desejos"
-        resumo = f"{emoji} **{persona}** {acao} · {com_fs} com Family Share"
 
         destinos = []
         canal = self.db.get_config("canal_atividades")
@@ -395,20 +395,15 @@ class Tracker:
         if (tipo == "jogo_novo" and u["familia_canal"]
                 and tipo in self.db.get_config("eventos_familia", PADRAO_FAMILIA)):
             destinos.append((u["familia_canal"], u["familia_nome"]))
-        perfil = self.perfis.get(sid)
         for destino, familia_nome in destinos:
+            rodape = f"Família {familia_nome}" if familia_nome else "Atividades Steam"
             for i in range(0, n, POR_MENSAGEM):
-                primeira = i == 0
-                e = discord.Embed(
-                    title=f"{emoji} {persona} {acao}" if primeira else f"{emoji} {persona}, continuação",
-                    description="\n".join(linhas[i:i + POR_MENSAGEM]),
-                    color=CORES[tipo],
-                )
-                if perfil and primeira:
-                    e.set_author(name=perfil["nome"], icon_url=perfil.get("avatar"), url=perfil.get("url"))
-                e.set_thumbnail(url=capas[i])
-                e.set_footer(text=f"Família {familia_nome}" if familia_nome else "Atividades Steam")
-                await self._enviar(destino, content=resumo if primeira else None, embed=e)
+                if i == 0:
+                    titulo = f"### {emoji} {persona} {acao}\n{com_fs} com Family Share"
+                else:
+                    titulo = f"### {emoji} {persona}, continuação"
+                await self._enviar(destino, view=layout_lote(titulo, itens[i:i + POR_MENSAGEM],
+                                                             CORES[tipo], rodape))
 
     async def _enviar(self, canal_id, **kwargs):
         canal = self.bot.get_channel(canal_id)

@@ -91,3 +91,15 @@ def card_jogo(appid, nome, app, fam) -> discord.Embed:
     )
     e.set_thumbnail(url=(app["header"] if app and app["header"] else None) or header_padrao(appid))
     return e
+
+
+def layout_lote(titulo: str, itens: list, cor: int, rodape: str) -> discord.ui.LayoutView:
+    """Mensagem no formato novo do Discord (Components V2): um bloco com o título
+    e uma linha por jogo, cada uma com a capa pequena do lado. itens = [(texto, url_capa)]."""
+    filhos = [discord.ui.TextDisplay(titulo), discord.ui.Separator()]
+    for texto, capa in itens:
+        filhos.append(discord.ui.Section(texto, accessory=discord.ui.Thumbnail(capa)))
+    filhos.append(discord.ui.TextDisplay(f"-# {rodape}"))
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(*filhos, accent_colour=cor))
+    return view
