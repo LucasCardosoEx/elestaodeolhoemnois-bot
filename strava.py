@@ -216,7 +216,7 @@ def montar_aviso(a, quem_txt, nome_pessoa):
         if tipo in COM_RITMO:
             e.add_field(name="Ritmo", value=fmt_ritmo(a["distance"], tempo))
         else:
-            e.add_field(name="Velocidade", value=f"{km / (tempo / 3600):.1f} km/h".replace(".", ",") if tempo else "-")
+            e.add_field(name="Velocidade média", value=f"{km / (tempo / 3600):.1f} km/h".replace(".", ",") if tempo else "-")
     if a.get("total_elevation_gain"):
         e.add_field(name="Elevação", value=f"{a['total_elevation_gain']:.0f} m")
     if a.get("average_heartrate"):
@@ -303,10 +303,24 @@ class StravaCmds(commands.Cog):
 
     grupo = app_commands.Group(name="strava", description="Atividades do Strava", guild_only=True)
 
-    @grupo.command(name="conectar", description="Passo 1: liga o teu app do Strava ao bot")
-    @app_commands.describe(client_id="Client ID do teu app (strava.com/settings/api)",
-                           client_secret="Client Secret do teu app")
-    async def conectar(self, it: discord.Interaction, client_id: str, client_secret: str):
+    async def _alvo(self, it: discord.Interaction, membro):
+        """Quem está sendo conectado: a própria pessoa ou, pra admins, o membro escolhido."""
+        if membro is None or membro.id == it.user.id:
+            return it.user, True
+        if not it.user.guild_permissions.manage_guild:
+            await responder(it, "Só quem gerencia o servidor pode conectar o Strava de outra pessoa.")
+            return None, False
+        return membro, False
+
+    @grupo.command(name="conectar", description="Passo 1: liga o app do Strava ao bot")
+    @app_commands.describe(client_id="Client ID do app (strava.com/settings/api)",
+                           client_secret="Client Secret do app",
+                           membro="Admins: conectar por outra pessoa")
+    async def conectar(self, it: discord.Interaction, client_id: str, client_secret: str,
+                       membro: discord.Member | None = None):
+        alvo, propria = await self._alvo(it, membro)
+        if alvo is None:
+            return
         client_id, client_secret = client_id.strip(), client_secret.strip()
         if not client_id.isdigit():
             return await responder(it, "O Client ID é só números. Pega em strava.com/settings/api.")
@@ -314,20 +328,31 @@ class StravaCmds(commands.Cog):
             "INSERT INTO strava(discord_id, client_id, client_secret) VALUES(?, ?, ?) "
             "ON CONFLICT(discord_id) DO UPDATE SET client_id=excluded.client_id, "
             "client_secret=excluded.client_secret, conectado=0",
-            (it.user.id, client_id, client_secret))
+            (alvo.id, client_id, client_secret))
         self.bot.db.con.commit()
-        await responder(
-            it,
-            f"**Passo 2:** abre este link, faz login e clica em **Autorizar**:\n"
-            f"<{Strava.link_autorizacao(client_id)}>\n\n"
-            "Vai abrir uma página que não carrega (endereço começando com `localhost`), é normal. "
-            "Copia o endereço inteiro da barra do navegador e manda em `/strava codigo`.")
+        link = Strava.link_autorizacao(client_id)
+        if propria:
+            texto = (f"**Passo 2:** abre este link, faz login e clica em **Autorizar**:\n<{link}>\n\n"
+                     "Vai abrir uma página que não carrega (endereço começando com `localhost`), é normal. "
+                     "Copia o endereço inteiro da barra do navegador e manda em `/strava codigo`.")
+        else:
+            texto = (f"**Passo 2:** manda este link pra {alvo.mention}. Ela abre, faz login no Strava "
+                     f"dela e clica em **Autorizar**:\n<{link}>\n\n"
+                     "Vai abrir uma página que não carrega (`localhost`). Ela te manda o endereço inteiro "
+                     f"da barra do navegador, e você roda `/strava codigo membro:@{alvo.display_name}`. "
+                     "O código expira em poucos minutos.")
+        await responder(it, texto)
 
     @grupo.command(name="codigo", description="Passo 3: cola o endereço que apareceu depois de autorizar")
-    @app_commands.describe(endereco="O endereço inteiro (http://localhost/?...code=...)")
-    async def codigo(self, it: discord.Interaction, endereco: str):
-        if not self.strava.conta(it.user.id):
-            return await responder(it, "Começa pelo `/strava conectar`.")
+    @app_commands.describe(endereco="O endereço inteiro (http://localhost/?...code=...)",
+                           membro="Admins: conectar por outra pessoa")
+    async def codigo(self, it: discord.Interaction, endereco: str, membro: discord.Member | None = None):
+        alvo, propria = await self._alvo(it, membro)
+        if alvo is None:
+            return
+        if not self.strava.conta(alvo.id):
+            return await responder(it, "Começa pelo `/strava conectar`"
+                                   + ("." if propria else f" com `membro:@{alvo.display_name}`."))
         q = urllib.parse.parse_qs(urllib.parse.urlparse(endereco.strip()).query)
         codigo = (q.get("code") or [endereco.strip()])[0]
         if "error" in q:
@@ -338,22 +363,29 @@ class StravaCmds(commands.Cog):
                                        "Roda o `/strava conectar` de novo e deixa tudo marcado.")
         await it.response.defer(ephemeral=True)
         try:
-            nome = await self.strava.trocar_codigo(it.user.id, codigo)
+            nome = await self.strava.trocar_codigo(alvo.id, codigo)
         except StravaErro as e:
             return await responder(it, f"O Strava recusou ({e}). O código vale uma vez só e expira rápido; "
                                        "roda o `/strava conectar` de novo.")
-        await self.bot.strava_tracker.checar_conta(self.strava.conta(it.user.id), anunciar=False)
+        await self.bot.strava_tracker.checar_conta(self.strava.conta(alvo.id), anunciar=False)
         aviso = "" if self.bot.db.get_config("canal_strava") else \
             "\n⚠️ Ainda falta um admin definir o canal com `/config canal-strava`."
-        await responder(it, f"✅ Strava conectado (**{nome or 'conta'}**). As próximas atividades vão aparecer "
-                            f"no canal. Atividades marcadas como *Somente eu* não aparecem.{aviso}")
+        dono = "" if propria else f" de {alvo.mention}"
+        await responder(it, f"✅ Strava{dono} conectado (**{nome or 'conta'}**). As próximas atividades vão "
+                            f"aparecer no canal. Atividades marcadas como *Somente eu* não aparecem.{aviso}")
 
-    @grupo.command(name="desconectar", description="Para de mostrar tuas atividades e apaga teus dados do bot")
-    async def desconectar(self, it: discord.Interaction):
-        self.bot.db.con.execute("DELETE FROM strava WHERE discord_id=?", (it.user.id,))
-        self.bot.db.con.execute("DELETE FROM strava_vistos WHERE discord_id=?", (it.user.id,))
+    @grupo.command(name="desconectar", description="Para de mostrar as atividades e apaga os dados do Strava no bot")
+    @app_commands.describe(membro="Admins: desconectar outra pessoa")
+    async def desconectar(self, it: discord.Interaction, membro: discord.Member | None = None):
+        alvo, propria = await self._alvo(it, membro)
+        if alvo is None:
+            return
+        self.bot.db.con.execute("DELETE FROM strava WHERE discord_id=?", (alvo.id,))
+        self.bot.db.con.execute("DELETE FROM strava_vistos WHERE discord_id=?", (alvo.id,))
         self.bot.db.con.commit()
-        await responder(it, "🗑️ Strava desconectado. Se quiser, revoga também em strava.com/settings/apps.")
+        quem = "" if propria else f" de {alvo.mention}"
+        await responder(it, f"🗑️ Strava{quem} desconectado. Pra revogar de vez, a pessoa vai em "
+                            "strava.com/settings/apps.")
 
     @grupo.command(name="listar", description="Quem está com o Strava conectado")
     async def listar(self, it: discord.Interaction):
