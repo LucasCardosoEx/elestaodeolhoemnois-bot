@@ -307,18 +307,24 @@ class StravaTracker:
             await self.anunciar(canal, c, a)
 
     async def usuario_discord(self, discord_id):
-        """Busca o usuário no Discord (o bot não tem a lista de membros em cache)."""
-        u = self.bot.get_user(discord_id)
-        if u is None:
-            try:
-                u = await self.bot.fetch_user(discord_id)
-            except discord.HTTPException:
-                return None
-        return u
+        """Busca a pessoa no Discord (o bot não tem a lista de membros em cache).
+        Prefere o membro do servidor, que traz o nome mostrado lá (apelido do servidor)."""
+        for guild in self.bot.guilds:
+            membro = guild.get_member(discord_id)
+            if membro is None:
+                try:
+                    membro = await guild.fetch_member(discord_id)
+                except discord.HTTPException:
+                    continue
+            return membro
+        try:
+            return await self.bot.fetch_user(discord_id)
+        except discord.HTTPException:
+            return None
 
     async def anunciar(self, canal_id, c, a):
         usuario = await self.usuario_discord(c["discord_id"])
-        nome = (usuario.name if usuario else None) or c["nome"] or "Alguém"
+        nome = (usuario.display_name if usuario else None) or "Alguém"
         e = montar_aviso(a, nome)
         if usuario:
             e.set_footer(text="Strava", icon_url=usuario.display_avatar.url)
