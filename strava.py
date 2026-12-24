@@ -5,7 +5,7 @@ import logging
 import os
 import time
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import aiohttp
 import discord
@@ -45,7 +45,19 @@ CREATE TABLE IF NOT EXISTS strava (
 );
 CREATE TABLE IF NOT EXISTS strava_vistos (discord_id INTEGER, atividade_id INTEGER,
     PRIMARY KEY (discord_id, atividade_id));
+CREATE TABLE IF NOT EXISTS strava_atividades (
+    discord_id INTEGER, atividade_id INTEGER,
+    dia TEXT,                 -- data local da atividade (AAAA-MM-DD)
+    tipo TEXT, distancia REAL, tempo INTEGER,
+    PRIMARY KEY (discord_id, atividade_id)
+);
 """
+BR = timezone(timedelta(hours=-3))
+NOMES_RECORDE = {
+    "400m": "400 m", "1/2 mile": "800 m", "1k": "1 km", "1 mile": "1 milha", "2 mile": "2 milhas",
+    "5k": "5 km", "10k": "10 km", "15k": "15 km", "10 mile": "10 milhas", "20k": "20 km",
+    "Half-Marathon": "meia maratona", "30k": "30 km", "Marathon": "maratona",
+}
 
 
 # ---------------- formatação ----------------
@@ -53,6 +65,12 @@ def fmt_tempo(seg):
     h, r = divmod(int(seg), 3600)
     m, s = divmod(r, 60)
     return f"{h}h{m:02d}min" if h else f"{m}min{s:02d}s"
+
+
+def fmt_curto(seg):
+    h, r = divmod(int(seg), 3600)
+    m, s = divmod(r, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
 def fmt_ritmo(metros, seg):
@@ -251,6 +269,56 @@ class Strava:
         self._cidades[chave] = texto
         return texto
 
+    async def detalhe(self, c, atividade_id):
+        """Atividade completa (recordes, tênis/bike). None se não der."""
+        try:
+            token = await self._access(c)
+            async with self.session.get(f"{API}/activities/{atividade_id}",
+                                        params={"include_all_efforts": "false"},
+                                        headers={"Authorization": f"Bearer {token}"}) as r:
+                return await r.json(content_type=None) if r.status == 200 else None
+        except (StravaErro, aiohttp.ClientError, asyncio.TimeoutError):
+            return None
+
+    # ---- histórico local (sequência de dias e resumo semanal) ----
+    def tem_historico(self, discord_id):
+        return self.db.con.execute("SELECT 1 FROM strava_atividades WHERE discord_id=? LIMIT 1",
+                                   (discord_id,)).fetchone() is not None
+
+    def guardar(self, discord_id, atividades):
+        linhas = []
+        for a in atividades:
+            dia = (a.get("start_date_local") or a.get("start_date") or "")[:10]
+            if dia:
+                linhas.append((discord_id, a["id"], dia, a.get("sport_type") or a.get("type"),
+                               a.get("distance") or 0, a.get("moving_time") or a.get("elapsed_time") or 0))
+        self.db.con.executemany("INSERT OR IGNORE INTO strava_atividades VALUES(?, ?, ?, ?, ?, ?)", linhas)
+        self.db.con.commit()
+
+    def dias_ativos(self, discord_id):
+        return {date.fromisoformat(r[0]) for r in self.db.con.execute(
+            "SELECT DISTINCT dia FROM strava_atividades WHERE discord_id=?", (discord_id,))}
+
+    def sequencia(self, discord_id, ate: date, tolerar_hoje=False):
+        """Dias seguidos com atividade terminando em `ate` (ou no dia anterior, se tolerar_hoje)."""
+        dias = self.dias_ativos(discord_id)
+        d = ate
+        if tolerar_hoje and d not in dias:
+            d -= timedelta(days=1)
+        n = 0
+        while d in dias:
+            n += 1
+            d -= timedelta(days=1)
+        return n
+
+    def semana(self, inicio: date):
+        fim = inicio + timedelta(days=6)
+        return self.db.con.execute(
+            "SELECT a.discord_id, SUM(a.distancia) km, SUM(a.tempo) tempo, COUNT(*) n, COUNT(DISTINCT a.dia) dias "
+            "FROM strava_atividades a JOIN strava s ON s.discord_id = a.discord_id AND s.conectado = 1 "
+            "WHERE a.dia BETWEEN ? AND ? GROUP BY a.discord_id ORDER BY km DESC, tempo DESC",
+            (inicio.isoformat(), fim.isoformat())).fetchall()
+
     def vistos(self, discord_id):
         return {r[0] for r in self.db.con.execute(
             "SELECT atividade_id FROM strava_vistos WHERE discord_id=?", (discord_id,))}
@@ -262,14 +330,53 @@ class Strava:
 
 
 # ---------------- aviso ----------------
-def montar_aviso(a, nome_pessoa, cidade=None):
+def linhas_extras(a, sequencia=0):
+    """Prova/longão, sequência de dias, recordes pessoais e tênis/bike."""
+    linhas = []
+    marcas = []
+    tipo_treino = a.get("workout_type")
+    if tipo_treino in (1, 11):
+        marcas.append("🏁 Prova")
+    elif tipo_treino == 2:
+        marcas.append("🛣️ Longão")
+    if sequencia >= 2:
+        marcas.append(f"🔥 {sequencia} dias seguidos")
+    if marcas:
+        linhas.append(" · ".join(marcas))
+
+    recordes = [f"{NOMES_RECORDE.get(b.get('name'), b.get('name'))} em {fmt_curto(b.get('elapsed_time') or 0)}"
+                for b in a.get("best_efforts") or [] if b.get("pr_rank") == 1]
+    extra = max((a.get("pr_count") or 0) - len(recordes), 0)
+    if recordes:
+        texto = ("🏅 Recorde pessoal: " if len(recordes) == 1 else "🏅 Recordes pessoais: ") + " · ".join(recordes)
+        if extra:
+            texto += f" · +{extra} em segmentos"
+        linhas.append(texto)
+    elif extra:
+        linhas.append(f"🏅 {extra} recorde{'s' if extra > 1 else ''} pessoa{'is' if extra > 1 else 'l'} em segmentos")
+
+    gear = a.get("gear") or {}
+    if gear.get("name"):
+        rotulo = "🚲 Bike" if str(gear.get("id", "")).startswith("b") else "👟 Tênis"
+        km = (gear.get("distance") or 0) / 1000
+        linhas.append(f"{rotulo}: {gear['name']}" + (f" ({km:.0f} km)" if km else ""))
+    return linhas
+
+
+def montar_aviso(a, nome_pessoa, cidade=None, sequencia=0):
     emoji, verbo = ESPORTES.get(a.get("sport_type") or a.get("type"), ("🏅", "treinou"))
     km = (a.get("distance") or 0) / 1000
     tempo = a.get("moving_time") or a.get("elapsed_time") or 0
     titulo = f"{emoji} {nome_pessoa} {verbo}" + (f" {km:.2f} km".replace(".", ",") if km >= 0.1 else "")
     url = f"https://www.strava.com/activities/{a['id']}"
-    e = discord.Embed(title=titulo[:256], url=url, color=COR,
-                      description=(f"**{a.get('name', '')}**" + (f"\n📍 {cidade}" if cidade else ""))[:4000])
+    extras = linhas_extras(a, sequencia)
+    descricao = [f"**{a.get('name', '')}**"]
+    if extras and not extras[0].startswith(("🏅", "🚲", "👟")):
+        descricao.append(extras.pop(0))  # prova/longão/sequência logo abaixo do nome
+    if cidade:
+        descricao.append(f"📍 {cidade}")
+    descricao += extras
+    e = discord.Embed(title=titulo[:256], url=url, color=COR, description="\n".join(descricao)[:4000])
     if km >= 0.1:
         e.add_field(name="Distância", value=f"{km:.2f} km".replace(".", ","))
     e.add_field(name="Tempo", value=fmt_tempo(tempo))
@@ -290,6 +397,14 @@ def montar_aviso(a, nome_pessoa, cidade=None):
     return e
 
 
+def montar_resumo(inicio: date, linhas_pessoas, total_km, total_n):
+    fim = inicio + timedelta(days=6)
+    e = discord.Embed(title=f"📊 Resumo da semana · {inicio:%d/%m} a {fim:%d/%m}",
+                      description="\n".join(linhas_pessoas)[:4000], color=COR)
+    e.set_footer(text=f"Grupo: {total_km:.1f} km · {total_n} atividade{'s' if total_n != 1 else ''}".replace(".", ","))
+    return e
+
+
 class StravaTracker:
     def __init__(self, bot):
         self.bot = bot
@@ -307,6 +422,10 @@ class StravaTracker:
                 await self.checar()
             except Exception:
                 log.exception("erro checando Strava")
+            try:
+                await self.talvez_resumo()
+            except Exception:
+                log.exception("erro no resumo semanal do Strava")
             await asyncio.sleep(INTERVALO_STRAVA)
 
     async def checar(self):
@@ -318,14 +437,17 @@ class StravaTracker:
     async def checar_conta(self, c, anunciar=True):
         did = c["discord_id"]
         try:
-            lista = await self.strava.atividades(c)
+            # sem histórico ainda: puxa mais atividades pra sequência e resumo já virem certos
+            lista = await self.strava.atividades(c, 10 if self.strava.tem_historico(did) else 60)
         except (StravaErro, aiohttp.ClientError, asyncio.TimeoutError) as e:
             self.strava.erros[did] = str(e)
             return
         self.strava.erros.pop(did, None)
+        self.strava.guardar(did, lista)
         vistos = self.strava.vistos(did)
-        novas = [a for a in lista if a["id"] not in vistos]
-        self.strava.marcar(did, [a["id"] for a in novas])
+        # só as 10 mais recentes podem virar aviso; o resto (puxado pro histórico) é marcado como visto
+        novas = [a for a in lista[:10] if a["id"] not in vistos]
+        self.strava.marcar(did, [a["id"] for a in lista])
         primeira_vez = not vistos
         if primeira_vez or not anunciar:
             return  # primeira leitura: só guarda o que já existe
@@ -355,7 +477,10 @@ class StravaTracker:
         usuario = await self.usuario_discord(c["discord_id"])
         nome = (usuario.display_name if usuario else None) or "Alguém"
         cidade = await self.strava.cidade(a.get("start_latlng"))
-        e = montar_aviso(a, nome, cidade)
+        a = {**a, **(await self.strava.detalhe(c, a["id"]) or {})}
+        dia = (a.get("start_date_local") or a.get("start_date") or "")[:10]
+        seq = self.strava.sequencia(c["discord_id"], date.fromisoformat(dia)) if dia else 0
+        e = montar_aviso(a, nome, cidade, seq)
         if usuario:
             e.set_footer(text="Strava", icon_url=usuario.display_avatar.url)
         arquivos = []
@@ -374,6 +499,57 @@ class StravaTracker:
             await canal.send(embed=e, files=arquivos, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException as erro:
             log.warning("não consegui enviar no canal do Strava: %s", erro)
+
+
+async def gerar_resumo(tracker, inicio: date):
+    """Embed do resumo da semana que começa em `inicio` (segunda). None se ninguém treinou."""
+    st = tracker.strava
+    linhas_db = st.semana(inicio)
+    if not linhas_db:
+        return None
+    hoje = datetime.now(BR).date()
+    medalhas = ["🥇", "🥈", "🥉"]
+    linhas, total_km, total_n = [], 0.0, 0
+    for k, r in enumerate(linhas_db):
+        usuario = await tracker.usuario_discord(r["discord_id"])
+        conta = st.conta(r["discord_id"])
+        nome = (usuario.display_name if usuario else None) or (conta["nome"] if conta else None) or "Alguém"
+        km = (r["km"] or 0) / 1000
+        partes = [f"**{nome}**"]
+        if km >= 0.1:
+            partes.append(f"{km:.1f} km".replace(".", ","))
+        partes.append(fmt_tempo(r["tempo"] or 0))
+        partes.append(f"{r['n']} atividade{'s' if r['n'] != 1 else ''}")
+        partes.append(f"{r['dias']}/7 dias")
+        seq = st.sequencia(r["discord_id"], hoje, tolerar_hoje=True)
+        if seq >= 2:
+            partes.append(f"🔥 {seq} seguidos")
+        posicao = medalhas[k] if k < 3 else f"{k + 1}."
+        linhas.append(f"{posicao} " + " · ".join(partes))
+        total_km += km
+        total_n += r["n"]
+    return montar_resumo(inicio, linhas, total_km, total_n)
+
+
+async def _talvez_resumo(self):
+    """Toda segunda a partir das 9h (horário de Brasília), posta o resumo da semana anterior."""
+    agora = datetime.now(BR)
+    if agora.weekday() != 0 or agora.hour < 9:
+        return
+    inicio = agora.date() - timedelta(days=7)
+    if self.bot.db.get_config("strava_ultimo_resumo") == inicio.isoformat():
+        return
+    canal_id = self.bot.db.get_config("canal_strava")
+    if not canal_id:
+        return
+    self.bot.db.set_config("strava_ultimo_resumo", inicio.isoformat())
+    e = await gerar_resumo(self, inicio)
+    if e is None:
+        return
+    canal = self.bot.get_channel(canal_id) or await self.bot.fetch_channel(canal_id)
+    await canal.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+StravaTracker.talvez_resumo = _talvez_resumo
 
 
 # ---------------- comandos ----------------
@@ -476,6 +652,20 @@ class StravaCmds(commands.Cog):
         linhas = [f"<@{c['discord_id']}> · {c['nome'] or 'Strava'} · "
                   f"{self.strava.erros.get(c['discord_id'], 'ok')}" for c in contas]
         e = discord.Embed(title="🏃 Strava conectado", description="\n".join(linhas)[:4000], color=COR)
+        await responder(it, embed=e, ephemeral=False)
+
+    @grupo.command(name="resumo", description="Resumo da semana: km, tempo e sequência de cada um")
+    @app_commands.choices(semana=[app_commands.Choice(name="Esta semana", value="atual"),
+                                  app_commands.Choice(name="Semana passada", value="passada")])
+    async def resumo(self, it: discord.Interaction, semana: app_commands.Choice[str] | None = None):
+        await it.response.defer()
+        hoje = datetime.now(BR).date()
+        inicio = hoje - timedelta(days=hoje.weekday())
+        if semana and semana.value == "passada":
+            inicio -= timedelta(days=7)
+        e = await gerar_resumo(self.bot.strava_tracker, inicio)
+        if e is None:
+            return await responder(it, "Ninguém registrou atividade nessa semana ainda.", ephemeral=False)
         await responder(it, embed=e, ephemeral=False)
 
     @grupo.command(name="checar-agora", description="Força uma checagem do Strava agora (admins)")
