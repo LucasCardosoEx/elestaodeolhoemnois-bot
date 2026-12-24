@@ -124,6 +124,7 @@ class Strava:
         self.db.con.commit()
         self.session: aiohttp.ClientSession | None = None
         self.erros: dict[int, str] = {}
+        self._cidades: dict = {}
 
     async def iniciar(self):
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25))
@@ -222,6 +223,34 @@ class Strava:
                 break
         return imagens
 
+    async def cidade(self, latlng):
+        """'Cidade, UF' a partir da coordenada de início (OpenStreetMap). None se não der."""
+        if not latlng or len(latlng) != 2:
+            return None
+        chave = (round(latlng[0], 2), round(latlng[1], 2))  # ~1 km: mesmo lugar, mesma consulta
+        if chave in self._cidades:
+            return self._cidades[chave]
+        try:
+            async with self.session.get(
+                "https://nominatim.openstreetmap.org/reverse",
+                params={"lat": latlng[0], "lon": latlng[1], "format": "jsonv2", "zoom": 10,
+                        "accept-language": "pt-BR"},
+                headers={"User-Agent": "SteamAtividadesBot/1.0 (bot de Discord)"},
+            ) as r:
+                if r.status != 200:
+                    return None
+                d = await r.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
+        end = d.get("address") or {}
+        nome = end.get("city") or end.get("town") or end.get("village") or end.get("municipality")
+        uf = (end.get("ISO3166-2-lvl4") or "").split("-")[-1] or end.get("state")
+        if end.get("country_code") not in (None, "br"):
+            uf = end.get("country") or uf
+        texto = ", ".join(x for x in (nome, uf) if x) or None
+        self._cidades[chave] = texto
+        return texto
+
     def vistos(self, discord_id):
         return {r[0] for r in self.db.con.execute(
             "SELECT atividade_id FROM strava_vistos WHERE discord_id=?", (discord_id,))}
@@ -233,14 +262,14 @@ class Strava:
 
 
 # ---------------- aviso ----------------
-def montar_aviso(a, nome_pessoa):
+def montar_aviso(a, nome_pessoa, cidade=None):
     emoji, verbo = ESPORTES.get(a.get("sport_type") or a.get("type"), ("🏅", "treinou"))
     km = (a.get("distance") or 0) / 1000
     tempo = a.get("moving_time") or a.get("elapsed_time") or 0
     titulo = f"{emoji} {nome_pessoa} {verbo}" + (f" {km:.2f} km".replace(".", ",") if km >= 0.1 else "")
     url = f"https://www.strava.com/activities/{a['id']}"
     e = discord.Embed(title=titulo[:256], url=url, color=COR,
-                      description=f"**{a.get('name', '')}**"[:4000])
+                      description=(f"**{a.get('name', '')}**" + (f"\n📍 {cidade}" if cidade else ""))[:4000])
     if km >= 0.1:
         e.add_field(name="Distância", value=f"{km:.2f} km".replace(".", ","))
     e.add_field(name="Tempo", value=fmt_tempo(tempo))
@@ -325,7 +354,8 @@ class StravaTracker:
     async def anunciar(self, canal_id, c, a):
         usuario = await self.usuario_discord(c["discord_id"])
         nome = (usuario.display_name if usuario else None) or "Alguém"
-        e = montar_aviso(a, nome)
+        cidade = await self.strava.cidade(a.get("start_latlng"))
+        e = montar_aviso(a, nome, cidade)
         if usuario:
             e.set_footer(text="Strava", icon_url=usuario.display_avatar.url)
         arquivos = []
