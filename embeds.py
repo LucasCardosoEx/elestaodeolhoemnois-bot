@@ -11,6 +11,8 @@ CORES = {
     "conquista": 0xF1C40F,
     "screenshot": 0x9B59B6,
     "wishlist": 0xE67E22,
+    "sessao": 0x1B9AF5,
+    "promocao": 0xE74C3C,
 }
 
 

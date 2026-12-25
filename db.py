@@ -9,10 +9,14 @@ TIPOS = {
     "conquista": "🏆 Conquistas",
     "screenshot": "📸 Prints (screenshots)",
     "wishlist": "⭐ Lista de desejos",
+    "sessao": "⏱️ Sessões de jogo (quanto tempo jogou)",
+    "promocao": "🔻 Promoções da lista de desejos",
 }
 PADRAO_ATIVIDADES = list(TIPOS)
-# Só compra vai pras famílias (é o único aviso em que o family share é checado e o jogo já é da pessoa)
-PADRAO_FAMILIA = ["jogo_novo"]
+# Nas famílias: compras e promoções de jogos com Family Share
+PADRAO_FAMILIA = ["jogo_novo", "promocao"]
+# Tipos criados depois da primeira versão: entram ligados em quem já tinha configuração salva
+TIPOS_NOVOS = {"sessao": ["atividades"], "promocao": ["atividades", "familia"]}
 
 def quem(u) -> str:
     """Menção do Discord se a pessoa tiver, senão o nome cadastrado."""
@@ -58,6 +62,14 @@ CREATE TABLE IF NOT EXISTS eventos (
     imagem TEXT, url TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_eventos_quando ON eventos(quando);
+CREATE TABLE IF NOT EXISTS steam_tempo (      -- minutos jogados por dia (pro resumo semanal)
+    steamid TEXT, dia TEXT, appid INTEGER, nome TEXT, minutos INTEGER,
+    PRIMARY KEY (steamid, dia, appid)
+);
+CREATE TABLE IF NOT EXISTS steam_conquistas ( -- conquistas por dia (pro resumo semanal)
+    steamid TEXT, dia TEXT, n INTEGER,
+    PRIMARY KEY (steamid, dia)
+);
 """
 
 
@@ -240,6 +252,49 @@ class DB:
         sql += " ORDER BY id DESC LIMIT ?"
         params.append(limite)
         return self._q(sql, params).fetchall()
+
+    def aplicar_tipos_novos(self):
+        """Liga os tipos de aviso novos pra quem já tinha salvo /config eventos antes deles existirem."""
+        feitos = set(self.get_config("tipos_novos_aplicados", []))
+        for tipo, destinos in TIPOS_NOVOS.items():
+            if tipo in feitos:
+                continue
+            for destino in destinos:
+                lista = self.get_config(f"eventos_{destino}")
+                if lista is not None and tipo not in lista:
+                    self.set_config(f"eventos_{destino}", sorted(lista + [tipo]))
+            feitos.add(tipo)
+        self.set_config("tipos_novos_aplicados", sorted(feitos))
+
+    # ---------- quem tem cada jogo ----------
+    def donos(self, appid):
+        """Contas registradas que têm o jogo na biblioteca (pela última leitura do bot)."""
+        return self._q(self._SELECT_USUARIO + " JOIN vistos v ON v.steamid = u.steamid "
+                       "AND v.tipo = 'jogo' AND v.chave = ? ORDER BY f.nome", (str(appid),)).fetchall()
+
+    # ---------- resumo semanal ----------
+    def somar_tempo(self, steamid, dia, appid, nome, minutos):
+        self._q("INSERT INTO steam_tempo VALUES(?, ?, ?, ?, ?) ON CONFLICT(steamid, dia, appid) "
+                "DO UPDATE SET minutos = minutos + excluded.minutos, nome = COALESCE(excluded.nome, nome)",
+                (steamid, dia, appid, nome, minutos))
+
+    def somar_conquistas(self, steamid, dia, n):
+        self._q("INSERT INTO steam_conquistas VALUES(?, ?, ?) ON CONFLICT(steamid, dia) "
+                "DO UPDATE SET n = n + excluded.n", (steamid, dia, n))
+
+    def tempo_periodo(self, ini, fim):
+        return self._q("SELECT steamid, appid, MAX(nome) nome, SUM(minutos) minutos FROM steam_tempo "
+                       "WHERE dia BETWEEN ? AND ? GROUP BY steamid, appid", (ini, fim)).fetchall()
+
+    def conquistas_periodo(self, ini, fim):
+        return {r["steamid"]: r["n"] for r in self._q(
+            "SELECT steamid, SUM(n) n FROM steam_conquistas WHERE dia BETWEEN ? AND ? GROUP BY steamid",
+            (ini, fim))}
+
+    def compras_periodo(self, ts_ini, ts_fim):
+        return {r["steamid"]: r["n"] for r in self._q(
+            "SELECT steamid, COUNT(*) n FROM eventos WHERE tipo = 'jogo_novo' AND appid IS NOT NULL "
+            "AND quando >= ? AND quando < ? GROUP BY steamid", (ts_ini, ts_fim))}
 
     def backup(self, destino):
         alvo = sqlite3.connect(destino)

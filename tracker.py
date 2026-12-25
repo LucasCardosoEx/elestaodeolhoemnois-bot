@@ -3,6 +3,7 @@ import io
 import logging
 import os
 import time
+from datetime import datetime, timedelta, timezone
 
 import discord
 
@@ -20,6 +21,37 @@ CHECA_FAMILY = {"jogo_novo", "wishlist"}
 LIMITE_UPLOAD_MB = int(os.getenv("LIMITE_UPLOAD_MB", "8"))  # margem abaixo dos 10 MB do Discord (servidor sem boost)
 
 POR_MENSAGEM = 10  # passou disso (jogos, conquistas, prints), abre uma mensagem de continuação
+INTERVALO_PROMOCOES = int(os.getenv("INTERVALO_PROMOCOES", "21600"))  # 6h
+SESSAO_MINIMA = 5 * 60   # sessões mais curtas que isso não viram aviso
+CONQUISTA_RARA = 5.0     # % de jogadores; abaixo disso ganha 💎
+BR = timezone(timedelta(hours=-3))
+
+
+def hoje_br():
+    return datetime.now(BR).date()
+
+
+def fmt_duracao(seg):
+    h, m = divmod(int(seg) // 60, 60)
+    return f"{h}h{m:02d}" if h else f"{m}min"
+
+
+def fmt_horas(minutos):
+    return f"{minutos / 60:.0f}h" if minutos >= 600 else fmt_duracao(minutos * 60)
+
+
+def fmt_pct(p):
+    return (f"{p:.1f}%" if p < 10 else f"{p:.0f}%").replace(".", ",")
+
+
+def nomes_unicos(usuarios):
+    vistos, out = set(), []
+    for u in usuarios:
+        q = quem(u)
+        if q not in vistos:
+            vistos.add(q)
+            out.append(q)
+    return ", ".join(out)
 
 
 class Tracker:
@@ -33,10 +65,18 @@ class Tracker:
         self.ultima_presenca = None
         self.ultima_atividade = None
         self._lock = asyncio.Lock()
+        self.raridade: dict[int, tuple[float, dict]] = {}
+        self.db.aplicar_tipos_novos()
 
     def iniciar(self):
         asyncio.create_task(self._loop(self.checar_presenca, INTERVALO_PRESENCA))
         asyncio.create_task(self._loop(self.checar_atividades, INTERVALO_ATIVIDADES))
+        asyncio.create_task(self._loop(self.checar_promocoes, INTERVALO_PROMOCOES))
+        asyncio.create_task(self._loop(self.talvez_resumo, 600))
+
+    def ativo(self, destino, tipo):
+        padrao = PADRAO_ATIVIDADES if destino == "atividades" else PADRAO_FAMILIA
+        return tipo in self.db.get_config(f"eventos_{destino}", padrao)
 
     async def _loop(self, func, intervalo):
         await self.bot.wait_until_ready()
@@ -87,10 +127,32 @@ class Tracker:
                         descricao=f"{quem(u)} está jogando agora.",
                         detalhe="começou a jogar",
                     ))
+            # sessão: guarda quando começou; quando o jogo fecha (ou troca), anuncia quanto durou
+            sessao = self.db.get_estado(sid, "sessao")
+            if sessao and sessao.get("gid") != gid:
+                duracao = agora - sessao["desde"]
+                if duracao >= SESSAO_MINIMA:
+                    await self._anunciar_sessao(u, sessao, duracao)
+                sessao = None
+                self.db.set_estado(sid, "sessao", None)
+            if gid and not sessao:
+                self.db.set_estado(sid, "sessao", {"gid": gid, "desde": agora,
+                                                   "nome": p.get("gameextrainfo") or f"App {gid}"})
             if gid:
                 self.db.set_estado(sid, f"visto_jogando:{gid}", agora)
             self.db.set_estado(sid, "jogando", gid or "")
         self.ultima_presenca = agora
+
+    async def _anunciar_sessao(self, u, sessao, duracao):
+        gid = sessao["gid"]
+        appid = int(gid) if gid.isdigit() and int(gid) < 2 ** 32 else None
+        total = (self.db.get_estado(u["steamid"], "playtime") or {}).get(str(appid), 0) if appid else 0
+        await self.publicar(Evento(
+            tipo="sessao", steamid=u["steamid"], discord_id=u["discord_id"], appid=appid, jogo=sessao["nome"],
+            titulo="⏱️ {persona} jogou {jogo} por " + fmt_duracao(duracao),
+            descricao=quem(u) + (f"\n🕹️ {fmt_horas(total)} no jogo" if total else ""),
+            detalhe=f"jogou {fmt_duracao(duracao)}",
+        ))
 
     # ================= jogos novos, conquistas, prints, wishlist =================
     async def checar_atividades(self):
@@ -165,14 +227,26 @@ class Tracker:
         self.db.set_estado(sid, "playtime", tempo)
         if anterior is None:
             return
+        dia = hoje_br().isoformat()
+        for a, m in tempo.items():
+            if a in anterior and m > anterior[a]:
+                self.db.somar_tempo(sid, dia, int(a), nomes.get(a), m - anterior[a])
         candidatos = [a for a, m in tempo.items() if m != anterior.get(a)]
         jogando = self.db.get_estado(sid, "jogando")
         if jogando and jogando in tempo and jogando not in candidatos:
             candidatos.append(jogando)
         for appid in candidatos[:15]:
-            await self._conquistas_jogo(u, int(appid), nomes.get(appid) or f"App {appid}")
+            await self._conquistas_jogo(u, int(appid), nomes.get(appid) or f"App {appid}", tempo.get(appid, 0))
 
-    async def _conquistas_jogo(self, u, appid, nome_jogo):
+    async def _raridade(self, appid):
+        cache = self.raridade.get(appid)
+        if cache and time.time() - cache[0] < 86400:
+            return cache[1]
+        dados = await self.steam.raridade_conquistas(appid)
+        self.raridade[appid] = (time.time(), dados)
+        return dados
+
+    async def _conquistas_jogo(self, u, appid, nome_jogo, minutos=0):
         sid = u["steamid"]
         lista = await self.steam.conquistas_jogador(sid, appid)
         if not lista:
@@ -190,13 +264,18 @@ class Tracker:
         if appid not in self.schemas:
             self.schemas[appid] = await self.steam.schema_conquistas(appid)
         schema = self.schemas[appid]
+        raridade = await self._raridade(appid)
+        self.db.somar_conquistas(sid, hoje_br().isoformat(), len(novas))
 
         linhas = []
         for a in novas:
             s = schema.get(a["apiname"], {})
             nome = s.get("displayName") or a.get("name") or a["apiname"]
             desc = s.get("description") or a.get("description") or ""
-            linhas.append(f"**{nome}**" + (f" — {desc}" if desc else ""))
+            pct = raridade.get(a["apiname"])
+            rara = pct is not None and pct < CONQUISTA_RARA
+            linhas.append(("💎 " if rara else "") + f"**{nome}**" + (f" — {desc}" if desc else "")
+                          + (f" · {fmt_pct(pct)} dos jogadores" if pct is not None else ""))
         blocos = [linhas[i:i + POR_MENSAGEM] for i in range(0, len(linhas), POR_MENSAGEM)]
 
         total, n_feitas = len(lista), len(feitas)
@@ -210,11 +289,12 @@ class Tracker:
             tipo="conquista", steamid=sid, discord_id=u["discord_id"], appid=appid, jogo=nome_jogo,
             titulo=titulo, descricao="\n".join(blocos[0]),
             thumb=schema.get(novas[0]["apiname"], {}).get("icon"),
-            campos=[("Progresso", f"{n_feitas}/{total} ({n_feitas * 100 // total}%)")],
+            campos=[("Progresso", f"{n_feitas}/{total} ({n_feitas * 100 // total}%)")]
+                   + ([("Tempo no jogo", fmt_horas(minutos))] if minutos else []),
             detalhe=("100% das conquistas" if completou else f"{n} conquista(s)"),
         ))
         canal = self.db.get_config("canal_atividades")
-        if len(blocos) > 1 and canal and "conquista" in self.db.get_config("eventos_atividades", PADRAO_ATIVIDADES):
+        if len(blocos) > 1 and canal and self.ativo("atividades", "conquista"):
             app = self.db.get_app(appid)
             jogo = (app["nome"] if app and app["nome"] else None) or nome_jogo
             persona = self.perfis.get(sid, {}).get("nome") or u["nome"] or "Alguém"
@@ -257,8 +337,7 @@ class Tracker:
         legenda = f"\n> {lista[0]['legenda']}" if n == 1 and lista[0]["legenda"] else ""
         cabecalho = f"{titulo} · [Ver na Steam](<{link}>){legenda}"
 
-        enviar = (self.db.get_config("canal_atividades")
-                  and "screenshot" in self.db.get_config("eventos_atividades", PADRAO_ATIVIDADES))
+        enviar = self.db.get_config("canal_atividades") and self.ativo("atividades", "screenshot")
         if enviar:
             canal = self.db.get_config("canal_atividades")
             limite = LIMITE_UPLOAD_MB * 1024 * 1024
@@ -294,6 +373,7 @@ class Tracker:
     async def _wishlist(self, u):
         sid = u["steamid"]
         itens = await self.steam.wishlist(sid)
+        self.db.set_estado(sid, "wishlist_atual", [i["appid"] for i in itens])
         if self._primeira_vez(sid, "wishlist", [i["appid"] for i in itens]):
             return
         vistos = self.db.vistos(sid, "wishlist")
@@ -339,6 +419,19 @@ class Tracker:
             return None
         return app["override"] if app["override"] is not None else app["family"]
 
+    def nota_familia(self, tipo, appid, u, fam):
+        """'⚠️ Já tinha na família' (compra) ou '💡 Dá pra jogar pela família' (lista de desejos)."""
+        if fam != 1 or not u or not u["familia_id"] or tipo not in ("jogo_novo", "wishlist"):
+            return None
+        outros = [d for d in self.db.donos(appid)
+                  if d["familia_id"] == u["familia_id"] and d["steamid"] != u["steamid"]]
+        if not outros:
+            return None
+        if tipo == "jogo_novo":
+            return f"⚠️ Já tinha na família: {nomes_unicos(outros)}"
+        nomes = nomes_unicos(outros)
+        return f"💡 Dá pra jogar pela família: {nomes} {'têm' if ', ' in nomes else 'tem'}"
+
     # ================= envio =================
     async def publicar(self, ev: Evento):
         app = await self.info_jogo(ev.appid) if ev.appid else None
@@ -347,14 +440,17 @@ class Tracker:
         nome_jogo = (app["nome"] if app and app["nome"] else None) or ev.jogo
         perfil = self.perfis.get(ev.steamid)
         u = self.db.usuario_por_steam(ev.steamid)
+        nota = self.nota_familia(ev.tipo, ev.appid, u, fam) if ev.appid else None
+        if nota:
+            ev.descricao = (ev.descricao + "\n" if ev.descricao else "") + nota
 
         canal_atividades = self.db.get_config("canal_atividades")
-        if canal_atividades and ev.tipo in self.db.get_config("eventos_atividades", PADRAO_ATIVIDADES):
+        if canal_atividades and self.ativo("atividades", ev.tipo):
             await self._enviar(canal_atividades, embeds=montar_embeds(ev, perfil, nome_jogo, app, fam))
 
         # Compras vão pro chat da família com ✅ ou ❌; os outros tipos, só se o jogo tem family share
         if ((fam == 1 or ev.tipo == "jogo_novo") and u and u["familia_canal"]
-                and ev.tipo in self.db.get_config("eventos_familia", PADRAO_FAMILIA)):
+                and self.ativo("familia", ev.tipo)):
             await self._enviar(
                 u["familia_canal"], content=ev.conteudo_familia if fam == 1 else None,
                 embeds=montar_embeds(ev, perfil, nome_jogo, app, fam, familia_nome=u["familia_nome"]),
@@ -377,6 +473,9 @@ class Tracker:
             preco = app["preco"] if app and app["preco"] else None
             texto = (f"**[{nome_jogo}]({LOJA}/app/{appid})**\n"
                      f"{ {1: '✅', 0: '❌'}.get(fam, '❔') } Family Share" + (f" · {preco}" if preco else ""))
+            nota = self.nota_familia(tipo, appid, u, fam)
+            if nota:
+                texto += f"\n{nota}"
             capa = (app["header"] if app and app["header"] else None) or header_padrao(appid)
             itens.append((texto, capa))
             self.db.registrar_evento(u["discord_id"], sid, tipo, appid, nome_jogo,
@@ -390,10 +489,10 @@ class Tracker:
 
         destinos = []
         canal = self.db.get_config("canal_atividades")
-        if canal and tipo in self.db.get_config("eventos_atividades", PADRAO_ATIVIDADES):
+        if canal and self.ativo("atividades", tipo):
             destinos.append((canal, None))
         if (tipo == "jogo_novo" and u["familia_canal"]
-                and tipo in self.db.get_config("eventos_familia", PADRAO_FAMILIA)):
+                and self.ativo("familia", tipo)):
             destinos.append((u["familia_canal"], u["familia_nome"]))
         for destino, familia_nome in destinos:
             rodape = f"Família {familia_nome}" if familia_nome else "Atividades Steam"
@@ -404,6 +503,151 @@ class Tracker:
                     titulo = f"### {emoji} {persona}, continuação"
                 await self._enviar(destino, view=layout_lote(titulo, itens[i:i + POR_MENSAGEM],
                                                              CORES[tipo], rodape))
+
+    # ================= promoções da lista de desejos =================
+    def desejos(self):
+        """{appid: [contas que têm o jogo na lista de desejos]}"""
+        mapa: dict[int, list] = {}
+        for u in self.db.usuarios():
+            for appid in self.db.get_estado(u["steamid"], "wishlist_atual") or []:
+                mapa.setdefault(int(appid), []).append(u)
+        return mapa
+
+    async def promocoes_atuais(self):
+        mapa = self.desejos()
+        precos = await self.steam.precos(list(mapa)) if mapa else {}
+        return mapa, {a: p for a, p in precos.items() if (p.get("discount_percent") or 0) > 0}
+
+    async def _item_promocao(self, appid, po, quem_quer):
+        app = await self.info_jogo(appid)
+        fam = self.family_efetivo(app)
+        nome = (app["nome"] if app and app["nome"] else None) or f"App {appid}"
+        texto = (f"**[{nome}]({LOJA}/app/{appid})**\n"
+                 f"🔻 -{po['discount_percent']}% · {po.get('final_formatted', '')}"
+                 + (f" ~~{po['initial_formatted']}~~" if po.get("initial_formatted") else "")
+                 + f" · { {1: '✅', 0: '❌'}.get(fam, '❔') } Family Share\n⭐ {nomes_unicos(quem_quer)}")
+        capa = (app["header"] if app and app["header"] else None) or header_padrao(appid)
+        return (texto, capa), fam
+
+    async def checar_promocoes(self):
+        mapa, promo = await self.promocoes_atuais()
+        avisadas = self.db.get_config("promo_avisadas")
+        atuais = {str(a): p["discount_percent"] for a, p in promo.items()}
+        self.db.set_config("promo_avisadas", atuais)
+        if avisadas is None:
+            return  # primeira vez: só guarda o que já está em promoção (dá pra ver com /jogos promocoes)
+        novas = [a for a, p in promo.items() if p["discount_percent"] > avisadas.get(str(a), 0)]
+        if not novas:
+            return
+        todos, por_familia = [], {}
+        for appid in novas:
+            item, fam = await self._item_promocao(appid, promo[appid], mapa[appid])
+            todos.append(item)
+            if fam == 1:
+                for u in mapa[appid]:
+                    if u["familia_canal"]:
+                        por_familia.setdefault((u["familia_canal"], u["familia_nome"]), [])
+                        if item not in por_familia[(u["familia_canal"], u["familia_nome"])]:
+                            por_familia[(u["familia_canal"], u["familia_nome"])].append(item)
+        canal = self.db.get_config("canal_atividades")
+        if canal and self.ativo("atividades", "promocao"):
+            await self._enviar_promocoes(canal, todos, "Atividades Steam")
+        if self.ativo("familia", "promocao"):
+            for (canal_fam, nome_fam), itens in por_familia.items():
+                await self._enviar_promocoes(canal_fam, itens, f"Família {nome_fam}")
+
+    async def _enviar_promocoes(self, canal, itens, rodape):
+        for i in range(0, len(itens), POR_MENSAGEM):
+            n = len(itens)
+            titulo = (f"### 🔻 Promoções na lista de desejos\n{n} jogo{'s' if n > 1 else ''} em promoção"
+                      if i == 0 else "### 🔻 Promoções, continuação")
+            await self._enviar(canal, view=layout_lote(titulo, itens[i:i + POR_MENSAGEM],
+                                                       CORES.get("promocao", 0xE74C3C), rodape))
+
+    # ================= resumo semanal =================
+    def montar_resumo(self, inicio):
+        """Embed do resumo da semana (segunda a domingo) que começa em `inicio`. None se não teve nada."""
+        fim = inicio + timedelta(days=6)
+        ini_s, fim_s = inicio.isoformat(), fim.isoformat()
+        ts_ini = int(datetime(inicio.year, inicio.month, inicio.day, tzinfo=BR).timestamp())
+        ts_fim = ts_ini + 7 * 86400
+        contas = {u["steamid"]: u for u in self.db.usuarios()}
+        tempo, conquistas, compras = (self.db.tempo_periodo(ini_s, fim_s), self.db.conquistas_periodo(ini_s, fim_s),
+                                      self.db.compras_periodo(ts_ini, ts_fim))
+        pessoas: dict = {}  # uma linha por pessoa (junta as várias contas Steam dela)
+
+        def pessoa(sid):
+            u = contas.get(sid)
+            if not u:
+                return None
+            chave = u["discord_id"] or f"s{sid}"
+            return pessoas.setdefault(chave, {"u": u, "min": 0, "jogos": {}, "conq": 0, "compras": 0})
+
+        jogos_grupo: dict = {}
+        for r in tempo:
+            p = pessoa(r["steamid"])
+            if not p:
+                continue
+            p["min"] += r["minutos"]
+            nome = r["nome"] or f"App {r['appid']}"
+            p["jogos"][nome] = p["jogos"].get(nome, 0) + r["minutos"]
+            jogos_grupo[nome] = jogos_grupo.get(nome, 0) + r["minutos"]
+        for sid, n in conquistas.items():
+            if (p := pessoa(sid)):
+                p["conq"] += n
+        for sid, n in compras.items():
+            if (p := pessoa(sid)):
+                p["compras"] += n
+        if not pessoas:
+            return None
+        ordem = sorted(pessoas.values(), key=lambda p: (p["min"], p["conq"], p["compras"]), reverse=True)
+        medalhas = ["🥇", "🥈", "🥉"]
+        linhas = []
+        for k, p in enumerate(ordem):
+            partes = [quem(p["u"])]
+            if p["min"]:
+                partes.append(fmt_horas(p["min"]))
+                partes.append("🎮 " + max(p["jogos"], key=p["jogos"].get))
+            if p["conq"]:
+                partes.append(f"🏆 {p['conq']}")
+            if p["compras"]:
+                partes.append(f"🛒 {p['compras']}")
+            linhas.append(f"{medalhas[k] if k < 3 else f'{k + 1}.'} " + " · ".join(partes))
+        e = discord.Embed(title=f"🎮 Resumo da semana na Steam · {inicio:%d/%m} a {fim:%d/%m}",
+                          description="\n".join(linhas)[:4000], color=0x1B9AF5)
+        total = sum(p["min"] for p in ordem)
+        rodape = f"Grupo: {fmt_horas(total)} jogadas" if total else "Grupo"
+        if jogos_grupo:
+            top = max(jogos_grupo, key=jogos_grupo.get)
+            rodape += f" · jogo da semana: {top} ({fmt_horas(jogos_grupo[top])})"
+        e.set_footer(text=rodape)
+        return e
+
+    async def talvez_resumo(self):
+        """Toda segunda a partir das 9h (Brasília), posta o resumo da semana anterior no canal de atividades."""
+        agora = datetime.now(BR)
+        if agora.weekday() != 0 or agora.hour < 9:
+            return
+        inicio = agora.date() - timedelta(days=7)
+        if self.db.get_config("steam_ultimo_resumo") == inicio.isoformat():
+            return
+        canal = self.db.get_config("canal_atividades")
+        if not canal:
+            return
+        self.db.set_config("steam_ultimo_resumo", inicio.isoformat())
+        e = self.montar_resumo(inicio)
+        if e:
+            await self._enviar(canal, embed=e)
+
+    # ================= jogando agora =================
+    def jogando_agora(self):
+        agora = int(time.time())
+        linhas = []
+        for u in self.db.usuarios():
+            sessao = self.db.get_estado(u["steamid"], "sessao")
+            if sessao and self.db.get_estado(u["steamid"], "jogando"):
+                linhas.append(f"🎮 {quem(u)} · **{sessao['nome']}** · há {fmt_duracao(agora - sessao['desde'])}")
+        return linhas
 
     async def _enviar(self, canal_id, **kwargs):
         canal = self.bot.get_channel(canal_id)

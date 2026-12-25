@@ -3,7 +3,7 @@ import os
 import sqlite3
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import discord
 from discord import app_commands
@@ -15,7 +15,8 @@ from steam_api import LOJA, SteamError, extrair_appid, header_padrao
 
 ADMIN = discord.Permissions(manage_guild=True)
 ESCOLHA_TIPOS = [app_commands.Choice(name=v, value=k) for k, v in TIPOS.items()]
-EMOJI = {"jogo_novo": "🛒", "jogando": "🎮", "conquista": "🏆", "screenshot": "📸", "wishlist": "⭐"}
+EMOJI = {"jogo_novo": "🛒", "jogando": "🎮", "conquista": "🏆", "screenshot": "📸", "wishlist": "⭐",
+         "sessao": "⏱️", "promocao": "🔻"}
 
 
 async def responder(it: discord.Interaction, texto=None, **kw):
@@ -39,6 +40,8 @@ class Comandos(commands.Cog):
                                 default_permissions=ADMIN, guild_only=True)
     familyshare = app_commands.Group(name="familyshare", description="Compartilhamento em família de um jogo",
                                      guild_only=True)
+    jogos = app_commands.Group(name="jogos", description="Quem está jogando, resumo da semana e promoções",
+                               guild_only=True)
 
     async def ac_familia(self, it: discord.Interaction, atual: str):
         return [app_commands.Choice(name=f["nome"], value=f["nome"])
@@ -271,6 +274,33 @@ class Comandos(commands.Cog):
             e.add_field(name="💰 Preço", value=app["preco"])
         await responder(it, embed=e, ephemeral=False)
 
+    @familyshare.command(name="quem-tem", description="Quem das famílias já tem um jogo")
+    @app_commands.describe(jogo="Nome, link da loja ou appid")
+    async def fs_quem_tem(self, it, jogo: str):
+        await it.response.defer(ephemeral=False)
+        appid = await self._achar_appid(jogo)
+        if not appid:
+            return await responder(it, "Não achei esse jogo na loja.", ephemeral=False)
+        tr = self.bot.tracker
+        app = await tr.info_jogo(appid)
+        donos = self.db.donos(appid)
+        e = discord.Embed(title=app["nome"] or f"App {appid}", url=f"{LOJA}/app/{appid}", color=0x1B9AF5,
+                          description=texto_family(tr.family_efetivo(app), app["override"] is not None))
+        e.set_thumbnail(url=app["header"] or header_padrao(appid))
+        if not donos:
+            e.add_field(name="Quem tem", value="Ninguém registrado tem esse jogo.", inline=False)
+        else:
+            grupos: dict = {}
+            for d in donos:
+                chave = d["familia_nome"] or "Sem família"
+                if quem(d) not in grupos.setdefault(chave, []):
+                    grupos[chave].append(quem(d))
+            for familia_nome, pessoas in grupos.items():
+                titulo = familia_nome if familia_nome == "Sem família" else f"Família {familia_nome}"
+                e.add_field(name=titulo, value=", ".join(pessoas)[:1024], inline=False)
+        e.set_footer(text="Com base na última leitura das bibliotecas pelo bot")
+        await responder(it, embed=e, ephemeral=False)
+
     @familyshare.command(name="definir", description="Corrige na mão se um jogo tem family share (admins)")
     @app_commands.describe(jogo="Nome, link da loja ou appid")
     @app_commands.choices(valor=[app_commands.Choice(name="Tem family share", value="sim"),
@@ -308,3 +338,42 @@ class Comandos(commands.Cog):
                           f"· {jogo} · {ev['detalhe']}{fam}")
         e = discord.Embed(title="📜 Histórico de atividades", description="\n".join(linhas)[:4000], color=0x5865F2)
         await responder(it, embed=e)
+
+    # ======================= /jogos =======================
+    @jogos.command(name="jogando", description="Quem está jogando agora")
+    async def jogos_jogando(self, it):
+        linhas = self.bot.tracker.jogando_agora()
+        if not linhas:
+            return await responder(it, "Ninguém jogando agora.", ephemeral=False)
+        e = discord.Embed(title="🎮 Jogando agora", description="\n".join(linhas)[:4000], color=0x1B9AF5)
+        await responder(it, embed=e, ephemeral=False)
+
+    @jogos.command(name="resumo", description="Resumo da semana: horas jogadas, conquistas e compras")
+    @app_commands.choices(semana=[app_commands.Choice(name="Esta semana", value="atual"),
+                                  app_commands.Choice(name="Semana passada", value="passada")])
+    async def jogos_resumo(self, it, semana: app_commands.Choice[str] | None = None):
+        from tracker import hoje_br
+        hoje = hoje_br()
+        inicio = hoje - timedelta(days=hoje.weekday())
+        if semana and semana.value == "passada":
+            inicio -= timedelta(days=7)
+        e = self.bot.tracker.montar_resumo(inicio)
+        if e is None:
+            return await responder(it, "Nada registrado nessa semana ainda.", ephemeral=False)
+        await responder(it, embed=e, ephemeral=False)
+
+    @jogos.command(name="promocoes", description="Jogos das listas de desejos que estão em promoção agora")
+    async def jogos_promocoes(self, it):
+        await it.response.defer(ephemeral=False)
+        tr = self.bot.tracker
+        mapa, promo = await tr.promocoes_atuais()
+        if not promo:
+            return await responder(it, "Nenhum jogo das listas de desejos em promoção agora.", ephemeral=False)
+        ordem = sorted(promo, key=lambda a: promo[a]["discount_percent"], reverse=True)
+        itens = [(await tr._item_promocao(a, promo[a], mapa[a]))[0] for a in ordem]
+        from embeds import layout_lote
+        for i in range(0, len(itens), 10):
+            titulo = (f"### 🔻 Promoções nas listas de desejos\n{len(itens)} jogo{'s' if len(itens) > 1 else ''}"
+                      if i == 0 else "### 🔻 Promoções, continuação")
+            view = layout_lote(titulo, itens[i:i + 10], 0xE74C3C, "Atividades Steam")
+            await it.followup.send(view=view, allowed_mentions=discord.AllowedMentions.none())
