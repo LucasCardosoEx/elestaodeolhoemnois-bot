@@ -225,22 +225,6 @@ class Steam:
         info = (d or {}).get(str(appid)) or {}
         return info.get("data") if info.get("success") else None
 
-    async def precos(self, appids):
-        """{appid: price_overview} de vários jogos de uma vez (a loja aceita lista com filters=price_overview)."""
-        resultado = {}
-        lista = [str(a) for a in appids]
-        for i in range(0, len(lista), 100):
-            try:
-                d = await self._loja("api/appdetails", appids=",".join(lista[i:i + 100]),
-                                     filters="price_overview", cc="br")
-            except SteamError:
-                continue
-            for appid, info in (d or {}).items():
-                dados = (info or {}).get("data")
-                if (info or {}).get("success") and isinstance(dados, dict) and dados.get("price_overview"):
-                    resultado[int(appid)] = dados["price_overview"]
-        return resultado
-
     async def raridade_conquistas(self, appid) -> dict:
         """{apiname: % de jogadores que têm a conquista} (dado público, não precisa de chave)."""
         try:

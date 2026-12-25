@@ -16,7 +16,7 @@ from steam_api import LOJA, SteamError, extrair_appid, header_padrao
 ADMIN = discord.Permissions(manage_guild=True)
 ESCOLHA_TIPOS = [app_commands.Choice(name=v, value=k) for k, v in TIPOS.items()]
 EMOJI = {"jogo_novo": "🛒", "jogando": "🎮", "conquista": "🏆", "screenshot": "📸", "wishlist": "⭐",
-         "sessao": "⏱️", "promocao": "🔻"}
+         "sessao": "⏱️"}
 
 
 async def responder(it: discord.Interaction, texto=None, **kw):
@@ -40,7 +40,7 @@ class Comandos(commands.Cog):
                                 default_permissions=ADMIN, guild_only=True)
     familyshare = app_commands.Group(name="familyshare", description="Compartilhamento em família de um jogo",
                                      guild_only=True)
-    jogos = app_commands.Group(name="jogos", description="Quem está jogando, resumo da semana e promoções",
+    jogos = app_commands.Group(name="jogos", description="Quem está jogando e resumo da semana",
                                guild_only=True)
 
     async def ac_familia(self, it: discord.Interaction, atual: str):
@@ -361,19 +361,3 @@ class Comandos(commands.Cog):
         if e is None:
             return await responder(it, "Nada registrado nessa semana ainda.", ephemeral=False)
         await responder(it, embed=e, ephemeral=False)
-
-    @jogos.command(name="promocoes", description="Jogos das listas de desejos que estão em promoção agora")
-    async def jogos_promocoes(self, it):
-        await it.response.defer(ephemeral=False)
-        tr = self.bot.tracker
-        mapa, promo = await tr.promocoes_atuais()
-        if not promo:
-            return await responder(it, "Nenhum jogo das listas de desejos em promoção agora.", ephemeral=False)
-        ordem = sorted(promo, key=lambda a: promo[a]["discount_percent"], reverse=True)
-        itens = [(await tr._item_promocao(a, promo[a], mapa[a]))[0] for a in ordem]
-        from embeds import layout_lote
-        for i in range(0, len(itens), 10):
-            titulo = (f"### 🔻 Promoções nas listas de desejos\n{len(itens)} jogo{'s' if len(itens) > 1 else ''}"
-                      if i == 0 else "### 🔻 Promoções, continuação")
-            view = layout_lote(titulo, itens[i:i + 10], 0xE74C3C, "Atividades Steam")
-            await it.followup.send(view=view, allowed_mentions=discord.AllowedMentions.none())

@@ -371,7 +371,6 @@ class Tracker:
     async def _wishlist(self, u):
         sid = u["steamid"]
         itens = await self.steam.wishlist(sid)
-        self.db.set_estado(sid, "wishlist_atual", [i["appid"] for i in itens])
         if self._primeira_vez(sid, "wishlist", [i["appid"] for i in itens]):
             return
         vistos = self.db.vistos(sid, "wishlist")
@@ -501,31 +500,6 @@ class Tracker:
                     titulo = f"### {emoji} {persona}, continuação"
                 await self._enviar(destino, view=layout_lote(titulo, itens[i:i + POR_MENSAGEM],
                                                              CORES[tipo], rodape))
-
-    # ================= promoções da lista de desejos (só sob demanda: /jogos promocoes) =================
-    def desejos(self):
-        """{appid: [contas que têm o jogo na lista de desejos]}"""
-        mapa: dict[int, list] = {}
-        for u in self.db.usuarios():
-            for appid in self.db.get_estado(u["steamid"], "wishlist_atual") or []:
-                mapa.setdefault(int(appid), []).append(u)
-        return mapa
-
-    async def promocoes_atuais(self):
-        mapa = self.desejos()
-        precos = await self.steam.precos(list(mapa)) if mapa else {}
-        return mapa, {a: p for a, p in precos.items() if (p.get("discount_percent") or 0) > 0}
-
-    async def _item_promocao(self, appid, po, quem_quer):
-        app = await self.info_jogo(appid)
-        fam = self.family_efetivo(app)
-        nome = (app["nome"] if app and app["nome"] else None) or f"App {appid}"
-        texto = (f"**[{nome}]({LOJA}/app/{appid})**\n"
-                 f"🔻 -{po['discount_percent']}% · {po.get('final_formatted', '')}"
-                 + (f" ~~{po['initial_formatted']}~~" if po.get("initial_formatted") else "")
-                 + f" · { {1: '✅', 0: '❌'}.get(fam, '❔') } Family Share\n⭐ {nomes_unicos(quem_quer)}")
-        capa = (app["header"] if app and app["header"] else None) or header_padrao(appid)
-        return (texto, capa), fam
 
     # ================= resumo semanal =================
     def montar_resumo(self, inicio):
