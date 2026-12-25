@@ -10,13 +10,12 @@ TIPOS = {
     "screenshot": "📸 Prints (screenshots)",
     "wishlist": "⭐ Lista de desejos",
     "sessao": "⏱️ Sessões de jogo (quanto tempo jogou)",
-    "promocao": "🔻 Promoções da lista de desejos",
 }
 PADRAO_ATIVIDADES = list(TIPOS)
-# Nas famílias: compras e promoções de jogos com Family Share
-PADRAO_FAMILIA = ["jogo_novo", "promocao"]
+# Nas famílias: compras (com ✅/❌ Family Share)
+PADRAO_FAMILIA = ["jogo_novo"]
 # Tipos criados depois da primeira versão: entram ligados em quem já tinha configuração salva
-TIPOS_NOVOS = {"sessao": ["atividades"], "promocao": ["atividades", "familia"]}
+TIPOS_NOVOS = {"sessao": ["atividades"]}
 
 def quem(u) -> str:
     """Menção do Discord se a pessoa tiver, senão o nome cadastrado."""

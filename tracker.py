@@ -21,7 +21,6 @@ CHECA_FAMILY = {"jogo_novo", "wishlist"}
 LIMITE_UPLOAD_MB = int(os.getenv("LIMITE_UPLOAD_MB", "8"))  # margem abaixo dos 10 MB do Discord (servidor sem boost)
 
 POR_MENSAGEM = 10  # passou disso (jogos, conquistas, prints), abre uma mensagem de continuação
-INTERVALO_PROMOCOES = int(os.getenv("INTERVALO_PROMOCOES", "21600"))  # 6h
 SESSAO_MINIMA = 5 * 60   # sessões mais curtas que isso não viram aviso
 CONQUISTA_RARA = 5.0     # % de jogadores; abaixo disso ganha 💎
 BR = timezone(timedelta(hours=-3))
@@ -71,7 +70,6 @@ class Tracker:
     def iniciar(self):
         asyncio.create_task(self._loop(self.checar_presenca, INTERVALO_PRESENCA))
         asyncio.create_task(self._loop(self.checar_atividades, INTERVALO_ATIVIDADES))
-        asyncio.create_task(self._loop(self.checar_promocoes, INTERVALO_PROMOCOES))
         asyncio.create_task(self._loop(self.talvez_resumo, 600))
 
     def ativo(self, destino, tipo):
@@ -504,7 +502,7 @@ class Tracker:
                 await self._enviar(destino, view=layout_lote(titulo, itens[i:i + POR_MENSAGEM],
                                                              CORES[tipo], rodape))
 
-    # ================= promoções da lista de desejos =================
+    # ================= promoções da lista de desejos (só sob demanda: /jogos promocoes) =================
     def desejos(self):
         """{appid: [contas que têm o jogo na lista de desejos]}"""
         mapa: dict[int, list] = {}
@@ -528,41 +526,6 @@ class Tracker:
                  + f" · { {1: '✅', 0: '❌'}.get(fam, '❔') } Family Share\n⭐ {nomes_unicos(quem_quer)}")
         capa = (app["header"] if app and app["header"] else None) or header_padrao(appid)
         return (texto, capa), fam
-
-    async def checar_promocoes(self):
-        mapa, promo = await self.promocoes_atuais()
-        avisadas = self.db.get_config("promo_avisadas")
-        atuais = {str(a): p["discount_percent"] for a, p in promo.items()}
-        self.db.set_config("promo_avisadas", atuais)
-        if avisadas is None:
-            return  # primeira vez: só guarda o que já está em promoção (dá pra ver com /jogos promocoes)
-        novas = [a for a, p in promo.items() if p["discount_percent"] > avisadas.get(str(a), 0)]
-        if not novas:
-            return
-        todos, por_familia = [], {}
-        for appid in novas:
-            item, fam = await self._item_promocao(appid, promo[appid], mapa[appid])
-            todos.append(item)
-            if fam == 1:
-                for u in mapa[appid]:
-                    if u["familia_canal"]:
-                        por_familia.setdefault((u["familia_canal"], u["familia_nome"]), [])
-                        if item not in por_familia[(u["familia_canal"], u["familia_nome"])]:
-                            por_familia[(u["familia_canal"], u["familia_nome"])].append(item)
-        canal = self.db.get_config("canal_atividades")
-        if canal and self.ativo("atividades", "promocao"):
-            await self._enviar_promocoes(canal, todos, "Atividades Steam")
-        if self.ativo("familia", "promocao"):
-            for (canal_fam, nome_fam), itens in por_familia.items():
-                await self._enviar_promocoes(canal_fam, itens, f"Família {nome_fam}")
-
-    async def _enviar_promocoes(self, canal, itens, rodape):
-        for i in range(0, len(itens), POR_MENSAGEM):
-            n = len(itens)
-            titulo = (f"### 🔻 Promoções na lista de desejos\n{n} jogo{'s' if n > 1 else ''} em promoção"
-                      if i == 0 else "### 🔻 Promoções, continuação")
-            await self._enviar(canal, view=layout_lote(titulo, itens[i:i + POR_MENSAGEM],
-                                                       CORES.get("promocao", 0xE74C3C), rodape))
 
     # ================= resumo semanal =================
     def montar_resumo(self, inicio):
